@@ -119,8 +119,38 @@ module.exports = async (req, res) => {
         // here hides bad-Markdown rejections and leaves Alena unaware that
         // a lead arrived. On Markdown parse rejection, retry once as plain
         // text so the lead still surfaces (degraded, but visible).
+        // Telegram caps a photo caption at 1024 chars while a text message may
+        // run to 4096. A third of real enquiries exceed 1024, so attaching the
+        // card as a caption made Telegram reject the whole send — the client saw
+        // an error and resubmitted, leaving a trail of empty forum topics.
+        // Send the photo bare and put the card in its own message instead.
+        const CAPTION_LIMIT = 1024;
+        const captionTooLong = messageText.length > CAPTION_LIMIT;
+        let referencePhotoSent = false; // the plain-text retry must not repost it
+
         async function sendToTelegram(useMarkdown) {
             const threadId = topicId ? topicId : undefined;
+            if (fileUploads.length > 0 && captionTooLong) {
+                if (!referencePhotoSent) {
+                    const formData = new FormData();
+                    formData.append('chat_id', chatId);
+                    if (threadId) formData.append('message_thread_id', String(threadId));
+                    formData.append('photo', new Blob([fileUploads[0].content], { type: fileUploads[0].contentType }), fileUploads[0].filename);
+                    const photoRes = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, { method: 'POST', body: formData });
+                    if (!photoRes.ok) {
+                        console.error('Reference photo send failed (non-fatal):', photoRes.status, await photoRes.text());
+                    }
+                    referencePhotoSent = true;
+                }
+                const payload = { chat_id: chatId, text: messageText, reply_markup: keyboard };
+                if (threadId) payload.message_thread_id = threadId;
+                if (useMarkdown) payload.parse_mode = 'Markdown';
+                return fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+            }
             if (fileUploads.length > 0) {
                 const formData = new FormData();
                 formData.append('chat_id', chatId);

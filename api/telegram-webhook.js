@@ -1,6 +1,6 @@
 const { sendRejectionEmail, sendBookingConfirmation, sendTouchupEmail, sendAftercareEmail } = require('./utils/email');
 const { generateIcs, googleCalendarUrl } = require('./utils/ics');
-const { buildMainMessage, buildKeyboard, appendTimelineAndEdit, escapeMd, fetchSessionPhotos } = require('./utils/telegram');
+const { buildMainMessage, buildKeyboard, appendTimelineAndEdit, escapeMd, fetchSessionPhotos, notifyAlena } = require('./utils/telegram');
 
 const awaitingDate = {};
 
@@ -864,16 +864,47 @@ module.exports = async (req, res) => {
     };
     
     if (message.caption) {
-      payload.caption = newText;
+      // Telegram caps a caption at 1024; an over-long one is rejected outright
+      payload.caption = newText.length > 1024 ? newText.slice(0, 1021) + '\u2026' : newText;
     } else {
       payload.text = newText;
     }
 
-    await fetch(`https://api.telegram.org/bot${token}/${method}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    }).catch(err => console.error('Telegram Edit Error:', err));
+    // A rejected edit used to pass unnoticed — fetch only rejects on network
+    // errors, so a 400 left the card frozen on Start Chat / Reject while the
+    // lead sat in Airtable with no buttons to act on. Check the response, and
+    // retry once unstyled: Markdown is the usual culprit (a caption cut at the
+    // limit can split an entity), and an unstyled card beats a dead one.
+    let tgEditRes;
+    try {
+      tgEditRes = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+    } catch (err) {
+      console.error('Telegram Edit Error:', err.message);
+    }
+
+    if (!tgEditRes || !tgEditRes.ok) {
+      if (tgEditRes) console.error('Telegram Edit rejected:', tgEditRes.status, await tgEditRes.text());
+      const plainPayload = { ...payload };
+      delete plainPayload.parse_mode;
+      try {
+        const retryRes = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(plainPayload)
+        });
+        if (!retryRes.ok) throw new Error(`${retryRes.status} ${await retryRes.text()}`);
+      } catch (err) {
+        console.error('Telegram Edit retry failed:', err.message);
+        await notifyAlena(
+          `⚠️ *Карточка не обновилась*\n👤 ${escapeMd(name)}\n` +
+          `Лид сохранён, но кнопки не появились. Нажми Start Chat ещё раз.`
+        );
+      }
+    }
 
   } else if (data === 'reject' || data === 'ask_reject') {
     const keyboard = {
