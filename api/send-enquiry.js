@@ -1,6 +1,6 @@
 const Busboy = require('busboy');
 const { sendEnquiryConfirmation } = require('./utils/email');
-const { escapeMd, notifyAlena, createForumTopic, pinMessage } = require('./utils/telegram');
+const { escapeMd, notifyAlena, createForumTopic, pinMessage, deleteForumTopic } = require('./utils/telegram');
 const { setCorsHeaders, setSecurityHeaders } = require('./utils/security');
 
 // In-memory rate limiter: max 5 submissions per IP per hour
@@ -124,51 +124,71 @@ module.exports = async (req, res) => {
         // card as a caption made Telegram reject the whole send — the client saw
         // an error and resubmitted, leaving a trail of empty forum topics.
         // Send the photo bare and put the card in its own message instead.
+        // The card is what Alena acts on, so nothing about the reference photo
+        // may stop it: an oversized or odd image used to fail the whole send,
+        // the client resubmitted, and each attempt left another empty topic.
         const CAPTION_LIMIT = 1024;
-        const captionTooLong = messageText.length > CAPTION_LIMIT;
-        let referencePhotoSent = false; // the plain-text retry must not repost it
+        const TEXT_LIMIT = 4096;
+        const asCaption = fileUploads.length > 0 && messageText.length <= CAPTION_LIMIT;
+        const cardText = messageText.length > TEXT_LIMIT
+            ? messageText.slice(0, TEXT_LIMIT - 1) + '…'
+            : messageText;
+        let referencePhotoSent = false; // never repost it on the plain-text retry
 
-        async function sendToTelegram(useMarkdown) {
-            const threadId = topicId ? topicId : undefined;
-            if (fileUploads.length > 0 && captionTooLong) {
-                if (!referencePhotoSent) {
-                    const formData = new FormData();
-                    formData.append('chat_id', chatId);
-                    if (threadId) formData.append('message_thread_id', String(threadId));
-                    formData.append('photo', new Blob([fileUploads[0].content], { type: fileUploads[0].contentType }), fileUploads[0].filename);
-                    const photoRes = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, { method: 'POST', body: formData });
-                    if (!photoRes.ok) {
-                        console.error('Reference photo send failed (non-fatal):', photoRes.status, await photoRes.text());
-                    }
-                    referencePhotoSent = true;
-                }
-                const payload = { chat_id: chatId, text: messageText, reply_markup: keyboard };
-                if (threadId) payload.message_thread_id = threadId;
-                if (useMarkdown) payload.parse_mode = 'Markdown';
-                return fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(payload)
-                });
-            }
-            if (fileUploads.length > 0) {
+        async function sendPhotoAlone() {
+            if (referencePhotoSent || fileUploads.length === 0) return;
+            referencePhotoSent = true;
+            try {
                 const formData = new FormData();
                 formData.append('chat_id', chatId);
-                if (threadId) formData.append('message_thread_id', String(threadId));
+                if (topicId) formData.append('message_thread_id', String(topicId));
                 formData.append('photo', new Blob([fileUploads[0].content], { type: fileUploads[0].contentType }), fileUploads[0].filename);
-                formData.append('caption', messageText);
-                if (useMarkdown) formData.append('parse_mode', 'Markdown');
-                formData.append('reply_markup', JSON.stringify(keyboard));
-                return fetch(`https://api.telegram.org/bot${token}/sendPhoto`, { method: 'POST', body: formData });
+                const photoRes = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, { method: 'POST', body: formData });
+                if (!photoRes.ok) {
+                    console.error('Reference photo send failed (non-fatal):', photoRes.status, await photoRes.text());
+                }
+            } catch (err) {
+                console.error('Reference photo send error (non-fatal):', err.message);
             }
-            const payload = { chat_id: chatId, text: messageText, reply_markup: keyboard };
-            if (threadId) payload.message_thread_id = threadId;
+        }
+
+        async function sendCardAsText(useMarkdown) {
+            const payload = { chat_id: chatId, text: cardText, reply_markup: keyboard };
+            if (topicId) payload.message_thread_id = topicId;
             if (useMarkdown) payload.parse_mode = 'Markdown';
             return fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(payload)
             });
+        }
+
+        async function sendCardWithPhoto(useMarkdown) {
+            const formData = new FormData();
+            formData.append('chat_id', chatId);
+            if (topicId) formData.append('message_thread_id', String(topicId));
+            formData.append('photo', new Blob([fileUploads[0].content], { type: fileUploads[0].contentType }), fileUploads[0].filename);
+            formData.append('caption', messageText);
+            if (useMarkdown) formData.append('parse_mode', 'Markdown');
+            formData.append('reply_markup', JSON.stringify(keyboard));
+            return fetch(`https://api.telegram.org/bot${token}/sendPhoto`, { method: 'POST', body: formData });
+        }
+
+        let photoCaptionRejected = false; // don't retry a photo Telegram already refused
+
+        async function sendToTelegram(useMarkdown) {
+            if (asCaption && !photoCaptionRejected) {
+                const res = await sendCardWithPhoto(useMarkdown);
+                if (res.ok) return res;
+                // Photo rejected (too large, odd dimensions, bad type) — the card
+                // still has to land, so post it on its own instead.
+                console.error('Card with photo rejected, falling back to text:', res.status, await res.text());
+                photoCaptionRejected = true;
+                referencePhotoSent = true;
+                return sendCardAsText(useMarkdown);
+            }
+            await sendPhotoAlone();
+            return sendCardAsText(useMarkdown);
         }
 
         let tgRes = await sendToTelegram(true);
@@ -182,6 +202,13 @@ module.exports = async (req, res) => {
         }
         if (!tgRes.ok) {
             const errBody = await tgRes.text();
+            // Nothing landed in the topic we just opened. Remove it, otherwise a
+            // resubmitting client leaves a pile of empty topics behind.
+            if (topicId) {
+                await deleteForumTopic(chatId, topicId);
+                console.error('Deleted orphan forum topic after failed send:', topicId);
+            }
+            await notifyAlena(`🚨 Заявка не дошла — Telegram отклонил отправку.\n👤 ${fields.name || 'Unknown'}\n📧 ${fields.email || '—'}\nОшибка: ${errBody.substring(0, 200)}`);
             throw new Error(`Telegram send failed: ${tgRes.status} ${errBody.substring(0, 300)}`);
         }
 
