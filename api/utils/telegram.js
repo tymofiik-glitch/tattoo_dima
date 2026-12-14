@@ -159,17 +159,25 @@ function buildKeyboard(fields, status) {
     return { inline_keyboard: rows };
   }
 
+  // Deposit link, with the session date when there is one. Without this link
+  // before a date is agreed, the only way to take a deposit early was a reusable
+  // Mollie link that carries no client data — those payments reached nobody.
+  const depositLink = (isoDate) =>
+    `https://kaktuz.ink/deposit` +
+    `?name=${encodeURIComponent(fields.Name || '')}` +
+    `&email=${encodeURIComponent(fields.Email || '')}` +
+    (fields.id ? `&leadId=${fields.id}` : '') +
+    (isoDate ? `&date=${encodeURIComponent(isoDate)}` : '') +
+    (groupSize > 1 ? `&groupSize=${groupSize}` : '');
+
   if (!dateSet && !depositPaid) {
     rows.push([{ text: '📅 Время + депозит', callback_data: 'set_date' }]);
+    if (fields.id) {
+      rows.push([{ text: '💳 Депозит без даты', url: depositLink(null) }]);
+    }
   } else if (dateSet && !depositPaid) {
     const shortDate = formatShortDate(sessionDate);
-    const depositUrl =
-      `https://kaktuz.ink/deposit` +
-      `?name=${encodeURIComponent(fields.Name || '')}` +
-      `&email=${encodeURIComponent(fields.Email || '')}` +
-      (fields.id ? `&leadId=${fields.id}` : '') +
-      `&date=${encodeURIComponent(sessionDate.toISOString())}` +
-      (groupSize > 1 ? `&groupSize=${groupSize}` : '');
+    const depositUrl = depositLink(sessionDate.toISOString());
     rows.push([{ text: `💳 Ссылка на депозит · ${shortDate}`, url: depositUrl }]);
     rows.push([{ text: '📝 Изменить дату', callback_data: 'set_date' }, { text: '⚠️ No-show', callback_data: 'ask_no_show' }]);
   } else {
