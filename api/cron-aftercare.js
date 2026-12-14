@@ -238,12 +238,32 @@ async function reconcilePayments() {
   const payments = (await res.json())._embedded?.payments || [];
 
   const now = Date.now();
-  const candidates = payments.filter(p => {
-    if (p.status !== 'paid' || !p.metadata?.leadId) return false;
+  const settled = payments.filter(p => {
+    if (p.status !== 'paid') return false;
     const paidAt = new Date(p.paidAt || p.createdAt).getTime();
     const ageMin = (now - paidAt) / 60000;
     return ageMin > RECONCILE_GRACE_MIN && ageMin < RECONCILE_WINDOW_DAYS * 24 * 60;
   });
+
+  const candidates = settled.filter(p => p.metadata?.leadId);
+
+  // A payment link built by hand in the Mollie dashboard carries no metadata and
+  // calls Mollie's own webhook, so nothing here can tie it to a client. It used
+  // to vanish silently: the card kept saying "waiting deposit" and a client paid
+  // twice. Flag it once — the day it lands — so Alena can record it by hand.
+  const unlinked = settled.filter(p => {
+    if (p.metadata?.leadId) return false;
+    const ageHours = (now - new Date(p.paidAt || p.createdAt).getTime()) / 3600000;
+    return ageHours < 26; // one daily run's worth, so each payment is reported once
+  });
+  for (const p of unlinked) {
+    await notifyAlena(
+      `⚠️ *Платёж без привязки к клиенту*\n` +
+      `${p.amount?.value} ${p.amount?.currency} · ${String(p.paidAt || p.createdAt).split('T')[0]} · \`${p.id}\`\n` +
+      `Оплата пришла не по ссылке из карточки, бот не знает, чья она. ` +
+      `Отметь депозит вручную и дальше присылай клиенту кнопку «💳 Ссылка на депозит» из карточки.`
+    );
+  }
 
   let recovered = 0, failed = 0;
   for (const p of candidates) {
@@ -279,7 +299,7 @@ async function reconcilePayments() {
     }
   }
 
-  return { scanned: candidates.length, recovered, failed };
+  return { scanned: candidates.length, recovered, failed, unlinked: unlinked.length };
 }
 
 module.exports = async (req, res) => {

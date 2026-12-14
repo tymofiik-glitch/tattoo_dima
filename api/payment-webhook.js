@@ -26,7 +26,8 @@ module.exports = async function handler(req, res) {
       return res.status(200).send('OK');
     }
 
-    const { name, email, leadId } = payment.metadata;
+    // A hand-made Mollie payment link sends metadata: null — don't crash on it
+    const { name, email, leadId } = payment.metadata || {};
     console.log('Payment SUCCESS:', id, payment.metadata);
 
     let record = null;
